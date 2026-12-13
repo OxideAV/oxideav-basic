@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/OxideAV/oxideav-basic/compare/v0.0.12...v0.0.13) - 2026-12-13
+
+### Other
+
+- Retain WAV interleave order for 7.1 PCM and ignore stale layouts after a downmix
+- Keep the original WAV speaker mask across equivalent layout aliases
+- Repair rustdoc links and mark literal notation as code
+- API hygiene: #[non_exhaustive] on WAV chunk records and growable enums
+
 ### Added
 
 - `Default` on the WAV chunk records `CuePoint`, `PlaylistSegment`,
