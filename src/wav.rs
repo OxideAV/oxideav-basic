@@ -55,17 +55,23 @@
 //! On the write side the muxer promotes the `fmt ` chunk to the
 //! 40-byte EXTENSIBLE form automatically for more than two channels or
 //! containers above 16 bits (the staged encoder guidance), deriving
-//! `dwChannelMask` from the stream's typed [`ChannelLayout`];
+//! `dwChannelMask` from the stream's typed [`ChannelLayout`]. If that
+//! type only approximates the input mask, the `wav-channel-mask` blob
+//! preserves the original four little-endian bytes across a remux.
 //! [`WavMuxOptions::with_extensible`] forces the form,
 //! [`WavMuxOptions::with_legacy_waveformatex`] suppresses the
 //! promotion.
 
 use oxideav_core::{
+    BlobKind, ContainerRegistry, Demuxer, MetadataBlob, Muxer, ReadSeek, WriteSeek,
+};
+use oxideav_core::{
     ChannelLayout, ChannelPosition, CodecId, CodecParameters, CodecResolver, Error, MediaType,
     Packet, Result, SampleFormat, StreamInfo, TimeBase,
 };
-use oxideav_core::{ContainerRegistry, Demuxer, Muxer, ReadSeek, WriteSeek};
 use std::io::{Read, Seek, SeekFrom, Write};
+
+const CHANNEL_MASK: BlobKind = BlobKind::from_static("wav-channel-mask");
 
 pub fn register(reg: &mut ContainerRegistry) {
     reg.register_demuxer("wav", open_demuxer);
@@ -1133,6 +1139,11 @@ pub fn open_wav_demuxer_with(
     params.channel_layout = fmt
         .channel_mask
         .and_then(|m| core_layout_for_mask(m, fmt.channels));
+    if let (Some(mask), Some(layout)) = (fmt.channel_mask, params.channel_layout)
+        && mask != channel_mask_for_layout(layout)
+    {
+        params.push_blob(MetadataBlob::new(CHANNEL_MASK, mask.to_le_bytes()));
+    }
     // bit_rate uses the on-wire bytes_per_second (== block_align *
     // sample_rate) — for A-law/μ-law that's 8 * channels * rate, NOT
     // the post-decode S16 rate.
@@ -6074,13 +6085,26 @@ pub fn open_muxer_with(
         .sample_rate
         .ok_or_else(|| Error::invalid("WAV muxer: missing sample rate"))?;
     let shape = wire_shape_for_params(&s.params)?;
+    // The typed layout maps back and side surrounds to the same
+    // variant. Reuse the wire mask only if it still describes this
+    // stream after any layout or channel-count conversion.
+    let preserved = s
+        .params
+        .blob(&CHANNEL_MASK)
+        .and_then(|b| b.data.as_slice().try_into().ok())
+        .map(u32::from_le_bytes)
+        .filter(|&mask| {
+            !opts.legacy_fmt
+                && s.params.channel_layout.is_some()
+                && core_layout_for_mask(mask, channels) == s.params.channel_layout
+        });
     Ok(Box::new(WavMuxer {
         output,
         channels,
         sample_rate,
         channel_layout: s.params.channel_layout,
         shape,
-        explicit_mask: opts.explicit_mask,
+        explicit_mask: opts.explicit_mask.or(preserved),
         valid_bits: opts.valid_bits,
         subformat_override: opts.subformat_override,
         legacy_fmt: opts.legacy_fmt,
@@ -6937,6 +6961,16 @@ mod tests {
         // The 0x3F "5.1 (Microsoft)" mask surfaces through the core
         // typed channel layout as well.
         assert_eq!(s.params.channel_layout, Some(ChannelLayout::Surround51));
+
+        let remux = mux_to_bytes(s, &payload, WavMuxOptions::default(), "ext-remux-51");
+        assert_eq!(&fmt_body(&remux)[20..24], &MASK_5_1.to_le_bytes());
+        let mut changed = s.clone();
+        changed.params.channel_layout = Some(ChannelLayout::Surround60);
+        let remux = mux_to_bytes(&changed, &payload, WavMuxOptions::default(), "ext-remux-60");
+        assert_eq!(
+            &fmt_body(&remux)[20..24],
+            &channel_mask_for_layout(ChannelLayout::Surround60).to_le_bytes()
+        );
 
         // Metadata round-trip.
         let md: std::collections::HashMap<String, String> =
