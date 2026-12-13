@@ -4759,7 +4759,7 @@ fn info_id_to_key(id: &[u8; 4]) -> Option<&'static str> {
 /// NUL-terminated text value (RIFF MCI §3 "INFO List Chunk"). Keeping
 /// the raw FOURCC (rather than the snake_case key) makes the writer
 /// fully general — any documented or vendor sub-ID round-trips, not just
-/// the ones [`info_id_to_key`] maps to a friendly key.
+/// the ones `info_id_to_key` maps to a friendly key.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct InfoEntry {
@@ -4806,7 +4806,7 @@ impl InfoChunk {
 
     /// Parse a `LIST INFO` body (the bytes *after* the 4-byte `INFO`
     /// list type — i.e. the sub-chunk sequence). Sub-chunks that overrun
-    /// the buffer terminate the scan (matching [`parse_info_list`]).
+    /// the buffer terminate the scan (matching `parse_info_list`).
     pub fn parse(buf: &[u8]) -> Self {
         let mut entries = Vec::new();
         let mut i = 0usize;
@@ -4866,7 +4866,7 @@ const BEXT_FIXED_LEN: usize = 602;
 /// (EBU Tech 3285 v2 §2.3 `BROADCAST_EXT`).
 ///
 /// Layout per `docs/container/riff/metadata/ebu-tech3285-bwf.pdf`. The
-/// fixed struct is always [`BEXT_FIXED_LEN`] (602) bytes regardless of
+/// fixed struct is always `BEXT_FIXED_LEN` (602) bytes regardless of
 /// `version`; `coding_history` is the variable-length ASCII tail past
 /// the fixed struct (`= chunk size − 602`). All multi-byte integers are
 /// little-endian (RIFF convention).
