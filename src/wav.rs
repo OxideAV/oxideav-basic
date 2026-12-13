@@ -1139,8 +1139,17 @@ pub fn open_wav_demuxer_with(
     params.channel_layout = fmt
         .channel_mask
         .and_then(|m| core_layout_for_mask(m, fmt.channels));
+    // WAV interleaves speakers by ascending bit number. A layout can
+    // name the same set in another order (7.1 puts sides first in core,
+    // backs first on the wire). Keep that order for other containers.
     if let (Some(mask), Some(layout)) = (fmt.channel_mask, params.channel_layout)
-        && mask != channel_mask_for_layout(layout)
+        && (mask != channel_mask_for_layout(layout)
+            || !layout
+                .positions()
+                .iter()
+                .copied()
+                .filter_map(speaker_bit)
+                .is_sorted())
     {
         params.push_blob(MetadataBlob::new(CHANNEL_MASK, mask.to_le_bytes()));
     }
@@ -6338,6 +6347,7 @@ impl Muxer for WavMuxer {
             None if !self.legacy_fmt && (self.channels > 2 || bits_per_sample > 16) => {
                 let layout = self
                     .channel_layout
+                    .filter(|l| l.channel_count() == self.channels)
                     .unwrap_or_else(|| ChannelLayout::from_count(self.channels));
                 Some(channel_mask_for_layout(layout))
             }
@@ -7802,6 +7812,27 @@ mod tests {
         assert_eq!(&buf[12..16], b"fmt ");
         let size = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
         &buf[20..20 + size]
+    }
+
+    #[test]
+    fn wav_order_survives_named_layout_aliases_but_not_a_downmix() {
+        let mut stream = make_stream(SampleFormat::S16, 8, 48_000);
+        stream.params.channel_layout = Some(ChannelLayout::Surround71);
+        let bytes = mux_to_bytes(&stream, &[0; 16], WavMuxOptions::default(), "ext-71");
+        let d = open_demux_from_bytes(bytes);
+        let mut downmixed = d.streams()[0].clone();
+        let mask = downmixed.params.blob(&CHANNEL_MASK).unwrap();
+        assert_eq!(mask.data, 0x63f_u32.to_le_bytes());
+        downmixed.params.channels = Some(2);
+        downmixed.params.codec_id = CodecId::new("pcm_s24le");
+        downmixed.params.sample_format = Some(SampleFormat::S24);
+        let bytes = mux_to_bytes(
+            &downmixed,
+            &[0; 6],
+            WavMuxOptions::default(),
+            "ext-71-downmixed",
+        );
+        assert_eq!(&fmt_body(&bytes)[20..24], &3_u32.to_le_bytes());
     }
 
     /// Container sizes above 16 bits auto-promote to EXTENSIBLE per
