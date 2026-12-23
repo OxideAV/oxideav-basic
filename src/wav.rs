@@ -706,6 +706,11 @@ pub fn open_wav_demuxer_with(
     if !(is_riff || is_rf64 || is_bw64) || &hdr[8..12] != b"WAVE" {
         return Err(Error::invalid("not a RIFF/RF64/BW64 WAVE file"));
     }
+    // A writer that cannot seek back (stdout, a socket) leaves both the
+    // form size and the `data` size at the all-ones placeholder. In a
+    // plain `RIFF` form that pair is "length unknown", not the RF64
+    // sentinel, which only has a meaning next to a `ds64` chunk.
+    let is_streamed = is_riff && hdr[4..8] == SIZE64_SENTINEL.to_le_bytes();
 
     // Walk chunks until we hit "data"; parse "fmt ", "ds64" and "LIST"
     // along the way.
@@ -792,6 +797,9 @@ pub fn open_wav_demuxer_with(
         // arithmetic and never hit the sentinel.
         let size = match resolve_chunk_size(&id_arr, on_wire_size, ds64.as_ref()) {
             Some(s) => s,
+            // The waveform of a streamed file runs to the end of the
+            // input; the placeholder is clamped to it below.
+            None if is_streamed && id == b"data" => SIZE64_SENTINEL as u64,
             None => {
                 return Err(Error::invalid(format!(
                     "RF64 chunk {:?} carries 0xFFFFFFFF sentinel but no ds64 override",
@@ -1086,7 +1094,14 @@ pub fn open_wav_demuxer_with(
     // `data` sub-chunk of a `wavl` LIST must have anchored the cursor.
     let data_offset =
         data_offset.ok_or_else(|| Error::invalid("WAV missing data / wavl waveform"))?;
-    let data_size = data_size.unwrap_or(0);
+    // The waveform cannot run past the input: a recording cut short, or a
+    // streamed file whose size was never filled in, declares more than it
+    // holds. Trusting that figure gives a wrong duration, seeks past the
+    // end, and an I/O error in place of the last packet.
+    let input_len = input.seek(SeekFrom::End(0))?;
+    let data_size = data_size
+        .unwrap_or(0)
+        .min(input_len.saturating_sub(data_offset));
 
     let codec_id = resolve_codec(&fmt, fmt_raw.as_deref().unwrap_or(&[]), codecs)?;
     // Sample format hint for the decoded shape (NOT the on-wire layout
@@ -1242,12 +1257,8 @@ pub fn open_wav_demuxer_with(
         input,
         streams: vec![stream],
         data_offset,
-        // Saturating: an RF64/BW64 `ds64` override can carry a `data_size`
-        // near the top of the u64 range; a plain `+` would overflow-panic
-        // in a debug build. The real payload is bounded by the stream, so
-        // clamping the notional end to u64::MAX is harmless — the decode
-        // cursor stops at real EOF regardless.
-        data_end: data_offset.saturating_add(data_size),
+        // `data_size` is clamped to the input above: this is a real offset.
+        data_end: data_offset + data_size,
         cursor: data_offset,
         block_align,
         chunk_frames: 1024,
@@ -13522,6 +13533,64 @@ mod tests {
         bytes.extend_from_slice(b"jun");
         let dmx = try_open(bytes).expect("partial trailing header must not abort the parse");
         assert_eq!(dmx.streams()[0].params.channels, Some(1));
+    }
+
+    /// A 16-bit mono 8 kHz `RIFF` WAVE with the given size fields and
+    /// payload.
+    fn wav_with_sizes(riff: u32, data: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&riff.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8_000u32.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Every packet's bytes, up to a clean end of stream.
+    fn drain_payload(dmx: &mut dyn Demuxer) -> Vec<u8> {
+        let mut got = Vec::new();
+        loop {
+            match dmx.next_packet() {
+                Ok(p) => got.extend_from_slice(&p.data),
+                Err(Error::Eof) => return got,
+                Err(e) => panic!("expected a clean end of stream, got {e}"),
+            }
+        }
+    }
+
+    /// A WAVE written to a pipe keeps `0xFFFFFFFF` in both size fields:
+    /// it opens, plays to the end of the input and reports the duration
+    /// that is really there.
+    #[test]
+    fn streamed_riff_with_unknown_sizes_plays_to_the_end() {
+        let payload: Vec<u8> = (0..6_000u32).map(|i| i as u8).collect();
+        let bytes = wav_with_sizes(u32::MAX, u32::MAX, &payload);
+        let mut dmx = try_open(bytes).expect("streamed WAV must open");
+        assert_eq!(dmx.streams()[0].duration, Some(3_000));
+        assert_eq!(dmx.duration_micros(), Some(375_000));
+        assert_eq!(drain_payload(&mut dmx), payload);
+    }
+
+    /// A recording cut short declares more waveform than the file holds.
+    /// The samples present are all delivered (the last packet used to be
+    /// lost to an I/O error) and the duration counts only them.
+    #[test]
+    fn truncated_data_chunk_delivers_every_sample_present() {
+        let payload: Vec<u8> = (0..6_000u32).map(|i| i as u8).collect();
+        let bytes = wav_with_sizes(1_000_036, 1_000_000, &payload);
+        let mut dmx = try_open(bytes).expect("truncated WAV must open");
+        assert_eq!(dmx.streams()[0].duration, Some(3_000));
+        assert_eq!(drain_payload(&mut dmx), payload);
+        assert_eq!(dmx.seek_to(0, 100_000).expect("seek"), 3_000);
+        assert!(matches!(dmx.next_packet(), Err(Error::Eof)));
     }
 
     /// Build a minimal RF64 WAVE whose mandatory `ds64` chunk carries the
