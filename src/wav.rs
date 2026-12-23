@@ -1115,7 +1115,8 @@ pub fn open_wav_demuxer_with(
 
     let time_base = TimeBase::new(1, fmt.sample_rate as i64);
     let block_align = fmt.block_align.max(1) as u64;
-    let block_samples = data_size / block_align;
+    let samples_per_block = u64::from(fmt.samples_per_block);
+    let block_samples = (data_size / block_align).saturating_mul(samples_per_block);
     // Prefer the `fact` chunk's per-channel sample count when present —
     // for compressed WAV streams (and for `wavl LIST` containers in
     // general) the `data_size / block_align` heuristic is meaningless
@@ -1171,7 +1172,7 @@ pub fn open_wav_demuxer_with(
     // bit_rate uses the on-wire bytes_per_second (== block_align *
     // sample_rate) — for A-law/μ-law that's 8 * channels * rate, NOT
     // the post-decode S16 rate.
-    params.bit_rate = Some(8 * block_align * (fmt.sample_rate as u64));
+    params.bit_rate = Some(8 * block_align * (fmt.sample_rate as u64) / samples_per_block);
 
     // Round-77 metadata: surface WAVEFORMATEXTENSIBLE side-info under
     // the same key shape `oxideav-avi` uses (without the per-stream
@@ -1261,7 +1262,8 @@ pub fn open_wav_demuxer_with(
         data_end: data_offset + data_size,
         cursor: data_offset,
         block_align,
-        chunk_frames: 1024,
+        chunk_blocks: (1024 / samples_per_block).max(1),
+        samples_per_block,
         samples_emitted: 0,
         metadata,
         duration_micros,
@@ -5259,6 +5261,21 @@ struct WaveFmt {
     channel_mask: Option<u32>,
     /// 16-byte SubFormat GUID. `None` outside EXTENSIBLE.
     subformat: Option<[u8; 16]>,
+    /// Samples per channel in one `block_align` unit: 1 for PCM and its
+    /// companded forms, `wSamplesPerBlock` for the block codecs that
+    /// state it.
+    samples_per_block: u16,
+}
+
+/// The `wSamplesPerBlock` a plain `WAVEFORMATEX` extension starts with,
+/// for the RFC 2361 formats that define it: MS ADPCM (0x0002), IMA ADPCM
+/// (0x0011) and GSM 6.10 (0x0031).
+fn samples_per_block_extension(format_tag: u16, buf: &[u8]) -> Option<u16> {
+    let &[cb0, cb1, spb0, spb1, ..] = buf.get(16..)? else {
+        return None;
+    };
+    (matches!(format_tag, 0x0002 | 0x0011 | 0x0031) && u16::from_le_bytes([cb0, cb1]) >= 2)
+        .then(|| u16::from_le_bytes([spb0, spb1]))
 }
 
 fn parse_fmt(buf: &[u8]) -> Result<WaveFmt> {
@@ -5274,6 +5291,7 @@ fn parse_fmt(buf: &[u8]) -> Result<WaveFmt> {
     let mut valid_bits_per_sample = None;
     let mut channel_mask = None;
     let mut subformat = None;
+    let mut samples_per_block = samples_per_block_extension(format_tag, buf);
     if format_tag == FMT_EXTENSIBLE {
         // WAVEFORMATEXTENSIBLE layout per
         // docs/container/riff/waveformatextensible/README.md
@@ -5325,6 +5343,8 @@ fn parse_fmt(buf: &[u8]) -> Result<WaveFmt> {
                      the wBitsPerSample container size ({bits_per_sample})"
                 )));
             }
+        } else {
+            samples_per_block = Some(union_word);
         }
         valid_bits_per_sample = Some(union_word);
         channel_mask = Some(mask);
@@ -5340,6 +5360,8 @@ fn parse_fmt(buf: &[u8]) -> Result<WaveFmt> {
         valid_bits_per_sample,
         channel_mask,
         subformat,
+        // 0 means "variable": nothing to count with.
+        samples_per_block: samples_per_block.unwrap_or(1).max(1),
     })
 }
 
@@ -5521,7 +5543,10 @@ pub struct WavDemuxer {
     data_end: u64,
     cursor: u64,
     block_align: u64,
-    chunk_frames: u64,
+    /// Blocks per packet.
+    chunk_blocks: u64,
+    /// Samples per channel in one block (1 for PCM).
+    samples_per_block: u64,
     samples_emitted: i64,
     metadata: Vec<(String, String)>,
     duration_micros: i64,
@@ -5737,7 +5762,7 @@ impl Demuxer for WavDemuxer {
             return Err(Error::Eof);
         }
         let remaining = self.data_end - self.cursor;
-        let want_bytes = (self.chunk_frames * self.block_align).min(remaining);
+        let want_bytes = (self.chunk_blocks * self.block_align).min(remaining);
         let want_bytes = (want_bytes / self.block_align) * self.block_align;
         if want_bytes == 0 {
             return Err(Error::Eof);
@@ -5750,7 +5775,7 @@ impl Demuxer for WavDemuxer {
         self.cursor += want_bytes;
 
         let stream = &self.streams[0];
-        let frames = want_bytes / self.block_align;
+        let frames = want_bytes / self.block_align * self.samples_per_block;
         let pts = self.samples_emitted;
         self.samples_emitted += frames as i64;
 
@@ -5768,12 +5793,14 @@ impl Demuxer for WavDemuxer {
                 "WAV: stream index {stream_index} out of range"
             )));
         }
-        // PCM is keyframe-only and frame-aligned: the target pts is a
-        // sample-index offset into the data chunk. Clamp to the valid
-        // range and translate to a byte offset.
-        let total_samples = (self.data_end - self.data_offset) / self.block_align;
-        let target = (pts.max(0) as u64).min(total_samples);
-        let new_cursor = self.data_offset + target * self.block_align;
+        // Every block stands alone, and the target pts is a sample index
+        // into the data chunk. Clamp to the valid range, go back to the
+        // block that holds it (a PCM block is one sample) and translate
+        // to a byte offset.
+        let total_blocks = (self.data_end - self.data_offset) / self.block_align;
+        let block = (pts.max(0) as u64 / self.samples_per_block).min(total_blocks);
+        let target = block * self.samples_per_block;
+        let new_cursor = self.data_offset + block * self.block_align;
 
         self.input.seek(SeekFrom::Start(new_cursor))?;
         self.cursor = new_cursor;
@@ -13590,6 +13617,50 @@ mod tests {
         assert_eq!(dmx.streams()[0].duration, Some(3_000));
         assert_eq!(drain_payload(&mut dmx), payload);
         assert_eq!(dmx.seek_to(0, 100_000).expect("seek"), 3_000);
+        assert!(matches!(dmx.next_packet(), Err(Error::Eof)));
+    }
+
+    /// Accepts every tag, as a registry with the ADPCM codecs does.
+    struct AnyTag;
+    impl CodecResolver for AnyTag {
+        fn resolve_tag(&self, _: &oxideav_core::ProbeContext) -> Option<CodecId> {
+            Some(CodecId::new("adpcm_ima_wav"))
+        }
+    }
+
+    /// Four IMA ADPCM blocks of 505 samples in 256 bytes: timestamps,
+    /// duration, bit rate and seeking count samples, not blocks.
+    #[test]
+    fn block_codec_timestamps_count_samples() {
+        let mut out = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        out.extend_from_slice(&20u32.to_le_bytes());
+        out.extend_from_slice(&0x0011u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8_000u32.to_le_bytes());
+        out.extend_from_slice(&4_055u32.to_le_bytes());
+        out.extend_from_slice(&256u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes()); // cbSize
+        out.extend_from_slice(&505u16.to_le_bytes()); // wSamplesPerBlock
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&1_024u32.to_le_bytes());
+        out.extend((0..1_024u32).map(|i| (i / 256) as u8));
+
+        let mut dmx =
+            open_wav_demuxer_with(Box::new(std::io::Cursor::new(out)), &AnyTag).expect("ADPCM WAV");
+        assert_eq!(dmx.streams()[0].duration, Some(4 * 505));
+        assert_eq!(dmx.duration_micros(), Some(252_500));
+        assert_eq!(dmx.streams()[0].params.bit_rate, Some(32_443));
+        let first = dmx.next_packet().expect("first");
+        assert_eq!((first.pts, first.duration), (Some(0), Some(2 * 505)));
+        let second = dmx.next_packet().expect("second");
+        assert_eq!(second.pts, Some(2 * 505));
+
+        // Half way into the third block: its start.
+        assert_eq!(dmx.seek_to(0, 1_250).expect("seek"), 1_010);
+        let landed = dmx.next_packet().expect("after the seek");
+        assert_eq!((landed.pts, landed.data[0]), (Some(1_010), 2));
+        assert_eq!(dmx.seek_to(0, i64::MAX).expect("seek"), 2_020);
         assert!(matches!(dmx.next_packet(), Err(Error::Eof)));
     }
 

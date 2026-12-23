@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and plays to the end of the input instead of being rejected
 - WAV cut short: the last samples are delivered instead of an I/O error,
   and the duration counts only what the file holds
+- WAV with a block codec (MS / IMA ADPCM, GSM 6.10): packet timestamps,
+  seeking and the bit rate count samples instead of blocks
 
 ## [0.0.13](https://github.com/OxideAV/oxideav-basic/compare/v0.0.12...v0.0.13) - 2026-12-13
 
