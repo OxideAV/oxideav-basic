@@ -776,6 +776,8 @@ pub fn open_wav_demuxer_with(
     }
     let mut data_offset: Option<u64> = None;
     let mut data_size: Option<u64> = None;
+    // The anchored `data` chunk has the streamed "length unknown" size.
+    let mut streamed_data = false;
     loop {
         let mut chdr = [0u8; 8];
         // A `wavl`-form file has no top-level `data` chunk to break on, so
@@ -795,11 +797,16 @@ pub fn open_wav_demuxer_with(
         // chunk-IDs can carry the 32-bit sentinel; the standalone
         // chunks (`fmt `, `bext`, etc.) are bounded by RIFF's 32-bit
         // arithmetic and never hit the sentinel.
+        let mut to_end = false;
         let size = match resolve_chunk_size(&id_arr, on_wire_size, ds64.as_ref()) {
             Some(s) => s,
             // The waveform of a streamed file runs to the end of the
-            // input; the placeholder is clamped to it below.
-            None if is_streamed && id == b"data" => SIZE64_SENTINEL as u64,
+            // input, however long that is (the placeholder is not a
+            // length: such a file can hold more than 4 GiB).
+            None if is_streamed && id == b"data" => {
+                to_end = true;
+                0
+            }
             None => {
                 return Err(Error::invalid(format!(
                     "RF64 chunk {:?} carries 0xFFFFFFFF sentinel but no ds64 override",
@@ -1080,7 +1087,14 @@ pub fn open_wav_demuxer_with(
                 // trailing metadata chunks are parsed too.
                 if data_offset.is_none() {
                     data_offset = Some(input.stream_position()?);
-                    data_size = Some(size);
+                    // An unknown length is clamped to the input below.
+                    data_size = Some(if to_end { u64::MAX } else { size });
+                    streamed_data = to_end;
+                }
+                if to_end {
+                    // Nothing can follow a waveform of unknown length:
+                    // whatever comes next is waveform, not a chunk.
+                    break;
                 }
                 skip_chunk_body(&mut *input, size)?;
             }
@@ -1124,6 +1138,10 @@ pub fn open_wav_demuxer_with(
     // the two should agree; when they don't we surface
     // `wav:fact.mismatch` so a downstream tool can flag the file rather
     // than silently trusting one number over the other.
+    // A writer that could not go back to fill in the sizes could not
+    // fill in the `fact` sample count either: what it holds is whatever
+    // was written before the first sample.
+    let fact_sample_count = fact_sample_count.filter(|_| !streamed_data);
     let total_samples = if let Some(fc) = fact_sample_count {
         if fc != block_samples {
             metadata.push((
@@ -5343,7 +5361,11 @@ fn parse_fmt(buf: &[u8]) -> Result<WaveFmt> {
                      the wBitsPerSample container size ({bits_per_sample})"
                 )));
             }
-        } else {
+        } else if waveformatex_tag(&g).is_some() {
+            // A block-compressed registry format in GUID form. A vendor
+            // GUID says nothing about its blocks (it can be linear PCM
+            // with the precision in this word), so it keeps one sample
+            // per `nBlockAlign`.
             samples_per_block = Some(union_word);
         }
         valid_bits_per_sample = Some(union_word);
@@ -13618,6 +13640,52 @@ mod tests {
         assert_eq!(drain_payload(&mut dmx), payload);
         assert_eq!(dmx.seek_to(0, 100_000).expect("seek"), 3_000);
         assert!(matches!(dmx.next_packet(), Err(Error::Eof)));
+    }
+
+    /// A streamed file with a `fact` chunk: its sample count was written
+    /// before any sample was, so the duration comes from the waveform.
+    #[test]
+    fn streamed_riff_ignores_the_unfilled_fact_count() {
+        let payload: Vec<u8> = (0..6_000u32).map(|i| i as u8).collect();
+        let plain = wav_with_sizes(u32::MAX, u32::MAX, &payload);
+        // Insert `fact` (count 0) between `fmt ` and `data`.
+        let mut bytes = plain[..36].to_vec();
+        bytes.extend_from_slice(b"fact");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&plain[36..]);
+        let mut dmx = try_open(bytes).expect("streamed WAV with fact must open");
+        assert_eq!(dmx.streams()[0].duration, Some(3_000));
+        assert_eq!(dmx.duration_micros(), Some(375_000));
+        assert_eq!(drain_payload(&mut dmx), payload);
+    }
+
+    /// An EXTENSIBLE stream with a vendor SubFormat keeps one sample per
+    /// `nBlockAlign`: the union WORD of an unknown GUID is not a block
+    /// geometry to count with.
+    #[test]
+    fn vendor_subformat_counts_one_sample_per_block() {
+        let mut out = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&FMT_EXTENSIBLE.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8_000u32.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        out.extend_from_slice(&16u16.to_le_bytes()); // union WORD
+        out.extend_from_slice(&4u32.to_le_bytes()); // dwChannelMask (FC)
+        out.extend_from_slice(&[0xABu8; 16]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&200u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 200]);
+
+        let mut dmx = try_open(out).expect("vendor SubFormat WAV");
+        assert_eq!(dmx.streams()[0].duration, Some(100));
+        assert_eq!(dmx.streams()[0].params.bit_rate, Some(128_000));
+        let first = dmx.next_packet().expect("first");
+        assert_eq!((first.pts, first.duration), (Some(0), Some(100)));
     }
 
     /// Accepts every tag, as a registry with the ADPCM codecs does.
