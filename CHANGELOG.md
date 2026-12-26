@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/OxideAV/oxideav-basic/compare/v0.0.13...v0.0.14) - 2026-12-26
+
+### Fixed
+
+- fixup for #13: end the chunk scan at a streamed data chunk and keep vendor SubFormats at one sample per block
+
+### Other
+
+- count samples, not blocks, for block codecs
+- play files whose data size is unknown or larger than the file
+
 ### Fixed
 
 - WAV written to a pipe (both size fields `0xFFFFFFFF`, no `ds64`) opens
