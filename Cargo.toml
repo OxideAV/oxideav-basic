@@ -14,7 +14,7 @@ keywords = ["multimedia", "audio", "wav", "pcm", "pure-rust"]
 categories = ["multimedia::encoding"]
 
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 # Dependency-free micro-benchmark (`harness = false` → a plain `main`
 # timing loop on stable, no external bench-harness crate).
